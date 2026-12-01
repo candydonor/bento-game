@@ -394,7 +394,6 @@
 
 .game-board { touch-action: none; cursor: default; }
 .game-board.pointing { cursor: pointer; }
-.game-board[aria-busy=true] { cursor: wait; }
 .game-effects { pointer-events: none; z-index: 4; }
 
 @media (max-height: 520px) {
@@ -412,22 +411,6 @@
 }
 
 .game-scene[data-paused] .game-storage-slot.warning::before { animation-play-state: paused; }
-
-.game-order.celebrating::before {
-  border-color: #85a673;
-  box-shadow: 0 0 5px #a3c38860, inset 0 1px 3px #a3c38837;
-}
-
-.game-order.celebrating::after {
-  position: absolute;
-  right: 5px;
-  top: 2px;
-  z-index: 1;
-  color: #4f754a;
-  content: '✓';
-  font-size: .82rem;
-  font-weight: 900;
-}
 
 .game-hint:not([hidden]) {
   display: flex;

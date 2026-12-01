@@ -184,7 +184,7 @@ function showRules() {
 }
 
 function pause() {
-  if (!scene || dialogKind) return;
+  if (!scene || dialogKind || scene.state.status !== 'playing') return;
   scene.setPaused(true);
   audio.silence();
   audio.pauseMusic();

@@ -1,10 +1,10 @@
 import './scene.css';
 import {
-  activeLayer, advanceTime, createGame, finishAction, ITEMS_PER_ORDER, LOGICAL_WIDTH, ORDER_SLOTS,
+  activeLayer, advanceTime, createGame, ITEMS_PER_ORDER, LOGICAL_WIDTH, ORDER_SLOTS,
   previewLayer, STORAGE_SLOTS,
   selectFood, setFieldHeight, setPaused,
-  type Action, type ActionEvent, type FoodItem, type Game, type Level,
-  type Presentation, type TransferEvent,
+  type Action, type FoodItem, type Game, type Level,
+  type OrderEvent, type Presentation, type TransferEvent,
 } from './game.ts';
 import { foodNames, type FoodType } from './levels.ts';
 import {
@@ -21,13 +21,20 @@ type SceneOptions = {
   onSound?: (sound: 'select' | 'delivery' | 'complete') => void;
 };
 
-type Sequence = {
-  events: ActionEvent[];
-  index: number;
-  started: number;
+type Flight = {
+  transfer: TransferEvent;
   source: Point;
-  flightSource: Point;
+  started: number;
+  duration: number;
 };
+
+type PendingDelivery = {
+  flight: Flight;
+  steps: (TransferEvent | OrderEvent)[];
+  nextStep: number;
+};
+
+type Impact = { target: TransferEvent['to']; started: number };
 
 const TRAY_FOOD_WIDTH = 32;
 const TRAY_FOOD_HEIGHT = 65;
@@ -35,6 +42,8 @@ const PREVIEW_FOOD_WIDTH = 23;
 const PREVIEW_FOOD_HEIGHT = 26;
 const PREVIEW_LEFT = (TRAY_WIDTH - PREVIEW_WIDTH) / 2;
 const SAUCER_FOOD_SCALE = .92;
+const LAYER_REVEAL_MS = 205;
+const IMPACT_MS = 165;
 
 const images = new Map<FoodType, HTMLImageElement>();
 const urls = new Map<FoodType, string>();
@@ -260,10 +269,11 @@ export function mountScene(container: HTMLElement, options: SceneOptions) {
   let destroyed = false;
   let gesture: (TapGesture & { pointerId: number; started: number }) | null = null;
   let keyboardId: string | null = null;
-  let sequence: Sequence | null = null;
-  let newLayer: { trayId: string; started: number } | null = null;
-  let hiddenLayer: { trayId: string; previousPreview: ReturnType<typeof previewLayer> } | null = null;
-  let impact: { target: TransferEvent['to']; started: number } | null = null;
+  const pending: PendingDelivery[] = [];
+  const layerReveals = new Map<string, number>();
+  const impacts: Impact[] = [];
+  let storageFlight: Flight | null = null;
+  let resultShown = false;
 
   Object.keys(foodNames).forEach(type => art(type as FoodType));
 
@@ -291,15 +301,9 @@ export function mountScene(container: HTMLElement, options: SceneOptions) {
       });
     });
 
-    const dangerous = snapshot.storage.length === STORAGE_SLOTS - 1;
-    const full = snapshot.storage.length === storageSlots.length;
-    warning.hidden = !dangerous;
-    scene.toggleAttribute('data-danger', dangerous || full);
     storageSlots.forEach((slot, index) => {
       const item = snapshot.storage[index];
       slot.classList.remove('outgoing');
-      slot.classList.toggle('warning', dangerous && index === storageSlots.length - 1);
-      slot.classList.toggle('overflowed', full);
       slot.setAttribute('aria-label', item ? foodNames[item.type] : 'Свободное блюдце');
       storageImages[index].hidden = !item;
       if (item) {
@@ -309,15 +313,25 @@ export function mountScene(container: HTMLElement, options: SceneOptions) {
     });
   }
 
+  function updateStorageWarning() {
+    const dangerous = state.storage.length === STORAGE_SLOTS - 1;
+    const full = state.storage.length === STORAGE_SLOTS;
+    warning.hidden = !dangerous;
+    scene.toggleAttribute('data-danger', dangerous || full);
+    storageSlots.forEach((slot, index) => {
+      slot.classList.toggle('warning', dangerous && index === STORAGE_SLOTS - 1);
+      slot.classList.toggle('overflowed', full);
+    });
+  }
+
   function drawBoard() {
     if (!boardContext || destroyed) return;
     boardContext.setTransform(dpr * scale, 0, 0, dpr * scale, 0, 0);
     boardContext.clearRect(0, 0, LOGICAL_WIDTH, fieldHeight);
     for (const { tray, x, y } of visibleTrays(state, fieldHeight)) {
       const active = activeLayer(tray);
-      const suppress = hiddenLayer?.trayId === tray.id;
-      const preview = suppress ? hiddenLayer?.previousPreview : previewLayer(tray);
-      const wood = active || suppress ? trayArt : emptyArt;
+      const preview = previewLayer(tray);
+      const wood = active ? trayArt : emptyArt;
       boardContext.drawImage(wood, x - 3, y - 2, TRAY_WIDTH + 6, TRAY_HEIGHT + 7);
 
       if (preview) {
@@ -328,10 +342,11 @@ export function mountScene(container: HTMLElement, options: SceneOptions) {
           drawFood(boardContext, item, centerX, y + PREVIEW_Y + PREVIEW_HEIGHT / 2 - 1, PREVIEW_FOOD_WIDTH, PREVIEW_FOOD_HEIGHT);
         });
       }
-      if (!active || suppress) continue;
+      if (!active) continue;
 
-      const opening = newLayer?.trayId === tray.id;
-      const grow = opening ? easeOut(Math.min(1, (runningTime - (newLayer?.started ?? 0)) / 205)) : 1;
+      const revealedAt = layerReveals.get(tray.id);
+      const reveal = revealedAt === undefined ? 1 : Math.min(1, (runningTime - revealedAt) / LAYER_REVEAL_MS);
+      const grow = easeOut(reveal);
       for (const [slot, item] of active.entries()) {
         if (!item) continue;
         const centerX = x + slotCenter(slot);
@@ -358,60 +373,68 @@ export function mountScene(container: HTMLElement, options: SceneOptions) {
     return storageSlots[target.slot].getBoundingClientRect();
   }
 
+  function hasLanded(flight: Flight): boolean {
+    return runningTime >= flight.started + flight.duration;
+  }
+
+  function drawFlight(context: CanvasRenderingContext2D, flight: Flight, bounds: DOMRect) {
+    const { transfer, source } = flight;
+    const targetRect = destination(transfer.to);
+    const target = midpoint(targetRect);
+    const start = { x: source.x * width, y: source.y * height };
+    const time = Math.min(1, (runningTime - flight.started) / flight.duration);
+    const reduced = motionPreference.matches;
+    const position = easeOut(time);
+    const x = start.x + (target.x - bounds.left - start.x) * position;
+    const lift = reduced ? 0 : Math.min(59, Math.abs(target.y - bounds.top - start.y) * .24);
+    const y = start.y + (target.y - bounds.top - start.y) * position - lift * Math.sin(Math.PI * position);
+    const saucerSource = transfer.from.kind === 'storage'
+      ? storageImages[transfer.from.slot].getBoundingClientRect()
+      : null;
+    const fromWidth = saucerSource?.width ?? TRAY_FOOD_WIDTH * scale;
+    const fromHeight = saucerSource?.height ?? TRAY_FOOD_HEIGHT * scale;
+    const targetScale = transfer.to.kind === 'storage' ? SAUCER_FOOD_SCALE : 1;
+    const flightWidth = fromWidth + (targetRect.width * targetScale - fromWidth) * position;
+    const flightHeight = fromHeight + (targetRect.height * targetScale - fromHeight) * position;
+    drawFood(context, transfer.item, x, y, flightWidth, flightHeight, (reduced ? 0 : .23) * Math.sin(Math.PI * position));
+  }
+
+  function drawImpact(context: CanvasRenderingContext2D, impact: Impact, bounds: DOMRect) {
+    const target = midpoint(destination(impact.target));
+    const x = target.x - bounds.left;
+    const y = target.y - bounds.top;
+    const time = (runningTime - impact.started) / IMPACT_MS;
+    const radius = 8 + 16 * easeOut(time);
+    context.globalAlpha = (1 - time) * .7;
+    context.beginPath();
+    context.ellipse(x, y, radius, radius * .75, 0, 0, Math.PI * 2);
+    context.lineWidth = 1.7;
+    context.strokeStyle = impact.target.kind === 'order' ? '#7caa6d' : '#fdfaee';
+    context.stroke();
+    for (let index = 0; index < 4; index++) {
+      const angle = -.4 + index * 1.75;
+      context.beginPath();
+      context.arc(x + Math.cos(angle) * radius, y + Math.sin(angle) * radius, 1.7 * (1 - time) + .5, 0, Math.PI * 2);
+      context.fillStyle = impact.target.kind === 'order' ? '#85ae73' : '#fff9e6';
+      context.fill();
+    }
+    context.globalAlpha = 1;
+  }
+
   function drawEffects() {
     if (!effectsContext || destroyed) return;
     effectsContext.setTransform(dpr, 0, 0, dpr, 0, 0);
     effectsContext.clearRect(0, 0, width, height);
-    if (!sequence && !impact) return;
-    const context = effectsContext;
-    const bounds = scene.getBoundingClientRect();
-    const event = sequence?.events[sequence.index];
-    if (event?.kind === 'transfer' && sequence) {
-      const targetRect = destination(event.to);
-      const target = midpoint(targetRect);
-      const start = { x: sequence.flightSource.x * width, y: sequence.flightSource.y * height };
-      const time = Math.min(1, (runningTime - sequence.started) / duration(event));
-      const reduced = motionPreference.matches;
-      const position = easeOut(time);
-      const x = start.x + (target.x - bounds.left - start.x) * position;
-      const lift = reduced ? 0 : Math.min(59, Math.abs(target.y - bounds.top - start.y) * .24);
-      const y = start.y + (target.y - bounds.top - start.y) * position - lift * Math.sin(Math.PI * position);
-      const saucerSource = event.from.kind === 'storage'
-        ? storageImages[event.from.slot].getBoundingClientRect()
-        : null;
-      const fromWidth = saucerSource?.width ?? TRAY_FOOD_WIDTH * scale;
-      const fromHeight = saucerSource?.height ?? TRAY_FOOD_HEIGHT * scale;
-      const targetScale = event.to.kind === 'storage' ? SAUCER_FOOD_SCALE : 1;
-      const flightWidth = fromWidth + (targetRect.width * targetScale - fromWidth) * position;
-      const flightHeight = fromHeight + (targetRect.height * targetScale - fromHeight) * position;
-      drawFood(context, event.item, x, y, flightWidth, flightHeight, (reduced ? 0 : .23) * Math.sin(Math.PI * position));
-    }
+    while (impacts.length && runningTime - impacts[0].started >= IMPACT_MS) impacts.shift();
+    if (!pending.length && !impacts.length) return;
 
-    if (impact) {
-      const elapsed = runningTime - impact.started;
-      if (elapsed >= 165 || motionPreference.matches) {
-        impact = null;
-        return;
-      }
-      const target = midpoint(destination(impact.target));
-      const x = target.x - bounds.left;
-      const y = target.y - bounds.top;
-      const time = elapsed / 165;
-      const radius = 8 + 16 * easeOut(time);
-      context.globalAlpha = (1 - time) * .7;
-      context.beginPath();
-      context.ellipse(x, y, radius, radius * .75, 0, 0, Math.PI * 2);
-      context.lineWidth = 1.7;
-      context.strokeStyle = impact.target.kind === 'order' ? '#7caa6d' : '#fdfaee';
-      context.stroke();
-      for (let index = 0; index < 4; index++) {
-        const angle = -.4 + index * 1.75;
-        context.beginPath();
-        context.arc(x + Math.cos(angle) * radius, y + Math.sin(angle) * radius, 1.7 * (1 - time) + .5, 0, Math.PI * 2);
-        context.fillStyle = impact.target.kind === 'order' ? '#85ae73' : '#fff9e6';
-        context.fill();
-      }
-      context.globalAlpha = 1;
+    const bounds = scene.getBoundingClientRect();
+    for (const delivery of pending) {
+      if (!hasLanded(delivery.flight)) drawFlight(effectsContext, delivery.flight, bounds);
+    }
+    if (storageFlight) drawFlight(effectsContext, storageFlight, bounds);
+    if (!motionPreference.matches) {
+      for (const impact of impacts) drawImpact(effectsContext, impact, bounds);
     }
   }
 
@@ -435,97 +458,77 @@ export function mountScene(container: HTMLElement, options: SceneOptions) {
     drawEffects();
   }
 
-  function duration(event: ActionEvent): number {
-    if (motionPreference.matches) return 110;
-    if (event.kind === 'transfer') return event.from.kind === 'tray' ? 275 : 230;
-    if (event.kind === 'layer') return 205;
-    return 280;
-  }
-
   function screenOrigin(point: Point): Point {
     const bounds = scene.getBoundingClientRect();
     return { x: (point.x - bounds.left) / width, y: (point.y - bounds.top) / height };
   }
 
-  function beginEvent(active: Sequence) {
-    const event = active.events[active.index];
-    if (event?.kind === 'layer') {
-      hiddenLayer = null;
-      newLayer = { trayId: event.trayId, started: active.started };
-    }
-    if (event?.kind === 'transfer') {
-      if (event.from.kind === 'storage') {
-        const slot = storageSlots[event.from.slot];
-        active.flightSource = screenOrigin(midpoint(storageImages[event.from.slot].getBoundingClientRect()));
-        slot.classList.add('outgoing');
-      } else {
-        active.flightSource = active.source;
-      }
-    }
-    if (event?.kind === 'order') {
-      orderCards[event.slot].classList.add('celebrating');
-      options.onSound?.('complete');
-    }
+  function deliver(transfer: TransferEvent) {
+    setPresentation(transfer.presentation);
+    if (!motionPreference.matches) impacts.push({ target: transfer.to, started: runningTime });
+    options.onSound?.('delivery');
   }
 
-  function endEvent(event: ActionEvent) {
-    if (event.kind === 'transfer') {
-      setPresentation(event.presentation);
-      impact = { target: event.to, started: runningTime };
-      options.onSound?.('delivery');
-    }
-    if (event.kind === 'order') {
+  function replaceOrder(event: OrderEvent) {
+    setPresentation(event.presentation);
+    options.onSound?.('complete');
+    if (!motionPreference.matches && event.replacement) {
       const card = orderCards[event.slot];
-      card.classList.remove('celebrating');
-      card.style.removeProperty('transform');
-      card.style.removeProperty('opacity');
-      setPresentation(event.presentation);
-      if (!motionPreference.matches && event.replacement) {
-        card.animate([{ transform: 'translateY(6px)', opacity: .65 }, { transform: 'none', opacity: 1 }], {
-          duration: 165,
-          easing: 'ease-out',
-        });
-      }
+      card.getAnimations().forEach(animation => animation.cancel());
+      card.animate([{ transform: 'translateY(6px)', opacity: .65 }, { transform: 'none', opacity: 1 }], {
+        duration: 165,
+        easing: 'ease-out',
+      });
     }
-    if (event.kind === 'layer') newLayer = null;
   }
 
-  function resolveEvents() {
-    while (sequence) {
-      const event = sequence.events[sequence.index];
-      const elapsed = runningTime - sequence.started;
-      if (event && elapsed < duration(event)) {
-        if (event.kind === 'order' && !motionPreference.matches) {
-          const out = Math.max(0, (elapsed / duration(event) - .46) / .54);
-          const card = orderCards[event.slot];
-          card.style.transform = `translateY(${-13 * easeOut(out)}px) scale(${1 - .03 * out})`;
-          card.style.opacity = String(1 - .9 * out);
-        }
-        return;
-      }
+  function settleStorage(transfer: TransferEvent): boolean {
+    if (transfer.from.kind !== 'storage') return true;
+    if (storageFlight) {
+      if (!hasLanded(storageFlight)) return false;
+      storageFlight = null;
+      return true;
+    }
 
-      if (event) {
-        endEvent(event);
-        sequence.index += 1;
-        sequence.started += duration(event);
-      }
+    // Keep automatic moves from delaying the next independently launched tray flight.
+    const nextFlight = pending[1]?.flight;
+    const timeUntilNext = nextFlight ? nextFlight.started + nextFlight.duration - runningTime : Infinity;
+    const duration = Math.min(motionPreference.matches ? 75 : 150, timeUntilNext);
+    if (duration < 48) return true;
 
-      if (sequence.index < sequence.events.length) {
-        beginEvent(sequence);
+    const slot = transfer.from.slot;
+    storageSlots[slot].classList.add('outgoing');
+    storageFlight = {
+      transfer,
+      source: screenOrigin(midpoint(storageImages[slot].getBoundingClientRect())),
+      started: runningTime,
+      duration,
+    };
+    return false;
+  }
+
+  function presentDeliveries() {
+    // Flight overlays move independently, but each snapshot builds on the prior tap.
+    while (pending.length) {
+      const delivery = pending[0];
+      const step = delivery.steps[delivery.nextStep];
+      if (!step) {
+        pending.shift();
         continue;
       }
-
-      sequence = null;
-      hiddenLayer = null;
-      newLayer = null;
-      board.removeAttribute('aria-busy');
-      finishAction(state);
-      if (state.status === 'won' || state.status === 'lost') {
-        impact = null;
-        pauseButton.disabled = true;
-        board.tabIndex = -1;
-        options.onResult(state.status, state);
+      if (step.kind === 'order') {
+        replaceOrder(step);
+      } else {
+        if (step.from.kind === 'tray' ? !hasLanded(delivery.flight) : !settleStorage(step)) return;
+        deliver(step);
       }
+      delivery.nextStep += 1;
+    }
+
+    if (!resultShown && (state.status === 'won' || state.status === 'lost')) {
+      resultShown = true;
+      impacts.length = 0;
+      options.onResult(state.status, state);
     }
   }
 
@@ -533,10 +536,13 @@ export function mountScene(container: HTMLElement, options: SceneOptions) {
     if (destroyed) return;
     const delta = lastFrame === null ? 0 : time - lastFrame;
     lastFrame = time;
-    if (!paused && (state.status === 'playing' || state.status === 'resolving')) {
+    if (!paused) {
       advanceTime(state, delta);
       runningTime += delta;
-      resolveEvents();
+      for (const [trayId, revealedAt] of layerReveals) {
+        if (runningTime - revealedAt >= LAYER_REVEAL_MS) layerReveals.delete(trayId);
+      }
+      presentDeliveries();
     }
 
     if (runningTime - hudTime > 90) {
@@ -546,7 +552,7 @@ export function mountScene(container: HTMLElement, options: SceneOptions) {
     }
     drawBoard();
     drawEffects();
-    if (!destroyed && !paused && (state.status === 'playing' || state.status === 'resolving')) {
+    if (!destroyed && !paused && (state.status === 'playing' || pending.length > 0)) {
       frame = requestAnimationFrame(tick);
     }
   }
@@ -559,24 +565,30 @@ export function mountScene(container: HTMLElement, options: SceneOptions) {
       x: bounds.left + center.x * scale,
       y: bounds.top + Math.max(0, Math.min(fieldHeight, center.y)) * scale,
     });
-    const tray = state.trays.find(item => item.id === slot.trayId);
-    const previousPreview = tray ? previewLayer(tray) : null;
     const action = selectFood(state, slot.item.id, true);
     if (!action) return;
 
-    board.setAttribute('aria-busy', 'true');
+    const transfer = action.events[0];
+    if (transfer?.kind !== 'transfer' || transfer.from.kind !== 'tray') {
+      throw new Error('A selected dish must start with a tray transfer');
+    }
+
     board.classList.remove('pointing');
-    sequence = {
-      events: action.events,
-      index: 0,
-      started: runningTime,
-      source,
-      flightSource: source,
-    };
-    if (action.events.some(event => event.kind === 'layer')) hiddenLayer = { trayId: slot.trayId, previousPreview };
+    for (const event of action.events) {
+      if (event.kind === 'layer') layerReveals.set(event.trayId, runningTime);
+    }
+    pending.push({
+      flight: { transfer, source, started: runningTime, duration: motionPreference.matches ? 90 : 235 },
+      steps: action.events.filter(event => event.kind !== 'layer'),
+      nextStep: 0,
+    });
+    if (action.outcome !== 'playing') {
+      pauseButton.disabled = true;
+      board.tabIndex = -1;
+    }
+    updateStorageWarning();
     options.onSound?.('select');
     options.onAction?.(action);
-    beginEvent(sequence);
   }
 
   function logicalPoint(clientX: number, clientY: number): Point {
@@ -652,6 +664,7 @@ export function mountScene(container: HTMLElement, options: SceneOptions) {
   observer.observe(field);
   window.addEventListener('resize', resize, listener);
   setPresentation(state);
+  updateStorageWarning();
   resize();
   frame = requestAnimationFrame(tick);
 
@@ -675,6 +688,11 @@ export function mountScene(container: HTMLElement, options: SceneOptions) {
     destroy() {
       destroyed = true;
       cancelAnimationFrame(frame);
+      pending.length = 0;
+      impacts.length = 0;
+      storageFlight = null;
+      layerReveals.clear();
+      scene.getAnimations({ subtree: true }).forEach(animation => animation.cancel());
       listeners.abort();
       observer.disconnect();
       scene.remove();

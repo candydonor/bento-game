@@ -141,20 +141,27 @@ function buildColumns(phases: ColumnPhases, speed: number): ColumnConfig[] {
   }))
 }
 
-function addExtendedOrder(tray: Tray, type: FoodType, orderIndex: number, witness: string[]): void {
-  const split = (orderIndex + tray.columnIndex) % 6 === 0
-  const counts = split ? [1, 2] : [ITEMS_PER_ORDER]
-  for (const count of counts) {
+type PlannedFood = { type: FoodType; witnessIndex: number }
+
+function fillExtendedTray(tray: Tray, planned: PlannedFood[], trayIndex: number, witness: string[]): void {
+  for (let cursor = 0; cursor < planned.length;) {
     const depth = tray.layers.length
+    const type = planned[cursor].type
+    const pureTriple = planned[cursor + 1]?.type === type && planned[cursor + 2]?.type === type
+    // Preserve a few obvious triples, but split most runs. This also lets
+    // dishes from adjacent courses share a layer where a run ends.
+    const size = pureTriple && (trayIndex + depth) % 3 !== 0 ? 2 : slots.length
     const layer: Layer = [null, null, null]
     const firstSlot = (depth + tray.columnIndex) % slots.length
-    for (let index = 0; index < count; index += 1) {
+    const items = planned.slice(cursor, cursor + size)
+    for (const [index, item] of items.entries()) {
       const slot = slots[(firstSlot + index) % slots.length]
       const id = `${tray.id}-${depth}-${slot}`
-      layer[slot] = { id, type }
-      witness.push(id)
+      layer[slot] = { id, type: item.type }
+      witness[item.witnessIndex] = id
     }
     tray.layers.push(layer)
+    cursor += items.length
   }
 }
 
@@ -165,8 +172,10 @@ function buildExtendedLevel({ id, name, orderCount, foodCount, speed }: typeof e
   const menu = foodTypes.map((_, index) => foodTypes[(foodCount - 1 - id % 3 + index * 11) % foodCount])
   const ordersPerDish = Math.floor(orderCount / foodCount)
   const extraOrders = orderCount % foodCount
-  const courseSize = 6
-  const trays: Tray[] = Array.from({ length: courseSize }, (_, row) => columns.map(columnIndex => ({
+  const courseCount = Math.ceil(foodCount / ORDER_SLOTS)
+  const courseSize = Math.floor(foodCount / courseCount)
+  const longerCourses = foodCount % courseCount
+  const trays: Tray[] = Array.from({ length: 6 }, (_, row) => columns.map(columnIndex => ({
     id: `${id}-tray-${row * columns.length + columnIndex + 1}`,
     columnIndex,
     baseY: row * TRAY_PITCH,
@@ -174,19 +183,31 @@ function buildExtendedLevel({ id, name, orderCount, foodCount, speed }: typeof e
     layers: [],
   }))).flat()
   const orders: FoodType[] = []
-  const witness: string[] = []
+  const plannedByTray = trays.map((): PlannedFood[] => [])
 
-  for (let start = 0; start < menu.length; start += courseSize) {
-    const course = menu.slice(start, start + courseSize)
-    const traysByDish = course.map((): Tray[] => [])
+  let start = 0
+  for (let courseIndex = 0; courseIndex < courseCount; courseIndex += 1) {
+    const size = courseSize + (courseIndex < longerCourses ? 1 : 0)
+    const course = menu.slice(start, start + size)
+    const traysByDish = course.map((): number[] => [])
     for (const [index, tray] of trays.entries()) {
       const row = Math.floor(index / columns.length)
-      const dishIndex = (row + tray.columnIndex * 2 + start / courseSize) % course.length
-      traysByDish[dishIndex].push(tray)
+      const dishIndex = (row + tray.columnIndex * 2 + courseIndex) % course.length
+      traysByDish[dishIndex].push(index)
     }
+    const dishPlacement = traysByDish.map(available => {
+      const mainByColumn = new Map(available.map(index => [trays[index].columnIndex, index]))
+      const ordinary = [...mainByColumn.values()]
+      const short = available.filter(index => !ordinary.includes(index))
+      // Shallow portions in the same locations expose two or three courses
+      // in one layer. Keep ordinary portions in every column as well.
+      const early = [...short, ...short.filter(index => (index + courseIndex) % 4 === 0)]
+      return { ordinary, early }
+    })
 
-    // Each tray has a single dish per course. A deeper dish can only be
-    // blocked by its own copies or by an earlier course already in the queue.
+    // Each tray has one dish per course, in queue order. In a mixed layer,
+    // earlier food is still accessible. Food below it is only blocked by its
+    // own type or by an earlier course whose orders are already available.
     for (let round = 0; round <= ordersPerDish; round += 1) {
       for (let index = 0; index < course.length; index += 1) {
         const dishIndex = (index + round) % course.length
@@ -194,14 +215,30 @@ function buildExtendedLevel({ id, name, orderCount, foodCount, speed }: typeof e
         if (round === ordersPerDish && !hasExtraOrder) continue
 
         const type = course[dishIndex]
-        const availableTrays = traysByDish[dishIndex]
-        const tray = availableTrays[round % availableTrays.length]
-        addExtendedOrder(tray, type, orders.length, witness)
+        const { ordinary, early } = dishPlacement[dishIndex]
+        const offset = round % ordinary.length
+        const candidates = [...ordinary.slice(offset), ...ordinary.slice(0, offset)]
+        if (early[round] !== undefined) candidates.unshift(early[round])
+
+        const usedColumns = new Set<number>()
+        for (const trayIndex of candidates) {
+          const column = trays[trayIndex].columnIndex
+          if (usedColumns.has(column)) continue
+
+          const witnessIndex = orders.length * ITEMS_PER_ORDER + usedColumns.size
+          plannedByTray[trayIndex].push({ type, witnessIndex })
+          usedColumns.add(column)
+          if (usedColumns.size === ITEMS_PER_ORDER) break
+        }
+        if (usedColumns.size !== ITEMS_PER_ORDER) throw new Error(`Not enough columns for ${type} in level ${id}`)
         orders.push(type)
       }
     }
+    start += size
   }
 
+  const witness: string[] = []
+  trays.forEach((tray, index) => fillExtendedTray(tray, plannedByTray[index], index, witness))
   return {
     id,
     name,

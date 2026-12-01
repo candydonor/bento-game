@@ -6,7 +6,6 @@ import {
   activeLayer,
   advanceTime,
   createGame,
-  finishAction,
   previewLayer,
   selectFood,
   setFieldHeight,
@@ -59,13 +58,9 @@ function assertBalance(game) {
   assert.equal(remaining + game.storage.length + inProgress + 3 * game.completedOrders, expected);
 }
 
-function perform(game, id, resolutionMs = 0) {
+function perform(game, id) {
   const action = selectFood(game, id, true);
   assert.ok(action, `Expected an accepted selection of ${id}`);
-  assert.equal(game.status, 'resolving');
-  assertBalance(game);
-  advanceTime(game, resolutionMs);
-  finishAction(game);
   assert.equal(game.status, action.outcome);
   assertBalance(game);
   return action;
@@ -225,39 +220,78 @@ test('a full storage causes defeat only if it remains full after automatic trans
       [food('e-4', e), food('e-5', e), food('e-6', e)],
     ]),
   ]);
-  for (const number of [1, 2, 3, 4, 5]) perform(losingGame, `e-${number}`);
+  for (const number of [1, 2, 3, 4]) perform(losingGame, `e-${number}`);
+  assert.equal(losingGame.status, 'playing');
+  const overflow = perform(losingGame, 'e-5');
 
   assert.equal(losingGame.status, 'lost');
   assert.equal(losingGame.storage.length, 5);
+  assert.equal(overflow.before.storage.length, 4);
+  assert.deepEqual(overflow.events.find(event => event.kind === 'transfer').to, { kind: 'storage', slot: 4 });
   assert.equal(selectFood(losingGame, 'e-6', true), null);
+  assert.deepEqual(itemIds(activeLayer(losingGame.trays[0])), [null, null, 'e-6']);
   const elapsed = losingGame.elapsedMs;
   advanceTime(losingGame, 500);
   assert.equal(losingGame.elapsedMs, elapsed);
 });
 
-test('hidden, duplicate and in-flight selections cannot change food or order counts', () => {
+test('immediate distinct taps are accepted while duplicate and hidden items stay unavailable', () => {
   const game = newGame([a], [tray('upper', [[food('one', a), food('two', a), food('three', a)]])]);
   assert.equal(selectFood(game, 'one', false), null);
   assert.equal(selectFood(game, 'not-here', true), null);
   assert.deepEqual(itemIds(activeLayer(game.trays[0])), ['one', 'two', 'three']);
 
-  const action = selectFood(game, 'one', true);
-  assert.ok(action);
-  assert.equal(selectFood(game, 'one', true), null);
-  assert.equal(selectFood(game, 'two', true), null);
-  assertBalance(game);
-  finishAction(game);
+  const first = perform(game, 'one');
   assert.equal(selectFood(game, 'one', true), null);
   assert.equal(game.orders[0].collected, 1);
   assert.deepEqual(itemIds(activeLayer(game.trays[0])), [null, 'two', 'three']);
 
-  perform(game, 'two');
-  perform(game, 'three');
+  const second = perform(game, 'two');
+  const third = perform(game, 'three');
+  assert.equal(game.elapsedMs, 0);
+  assert.deepEqual([first, second, third].map(action => action.before.orders[0].collected), [0, 1, 2]);
+  assert.deepEqual([first, second, third].map(action =>
+    action.events.find(event => event.kind === 'transfer').presentation.orders[0].collected
+  ), [1, 2, 3]);
   assert.equal(game.status, 'won');
   assert.equal(game.completedOrders, 1);
   assert.ok(game.orders.every(order => order === null));
   assert.equal(allFood(game.trays).length, 0);
   assert.equal(game.storage.length, 0);
+});
+
+test('rapid taps use the new layer and the order activated by the previous tap', () => {
+  const game = newGame([a, b, c, d, e], [
+    tray('upper', [
+      [food('a-1', a), food('a-2', a), food('a-3', a)],
+      [food('e-2', e), food('e-3', e), null],
+    ]),
+    tray('reserve', [[food('e-1', e), null, null]]),
+  ]);
+  const stored = perform(game, 'e-1');
+  perform(game, 'a-1');
+  perform(game, 'a-2');
+  assert.equal(selectFood(game, 'e-2', true), null);
+
+  const completed = perform(game, 'a-3');
+  const next = perform(game, 'e-2');
+  assert.equal(selectFood(game, 'e-2', true), null);
+  const last = perform(game, 'e-3');
+  assert.equal(game.elapsedMs, 0);
+
+  const replacement = completed.events.find(event => event.kind === 'order');
+  assert.equal(replacement.completed.foodType, a);
+  assert.equal(replacement.replacement.foodType, e);
+  assert.equal(replacement.replacement.collected, 0);
+  assert.deepEqual(itemIds(stored.events.find(event => event.kind === 'transfer').presentation.storage), ['e-1']);
+  assert.deepEqual(itemIds(completed.before.storage), ['e-1']);
+  assert.equal(completed.events.find(event => event.kind === 'transfer' && event.from.kind === 'storage').item.id, 'e-1');
+  assert.deepEqual(next.before.storage, []);
+  assert.equal(next.before.orders[0].collected, 1);
+  assert.deepEqual(next.events.find(event => event.kind === 'transfer').to, { kind: 'order', slot: 0, position: 1 });
+  assert.equal(last.before.orders[0].collected, 2);
+  assert.equal(game.orders[0], null);
+  assert.equal(game.completedOrders, 2);
 });
 
 test('independent columns move up/down by elapsed time at different frame frequencies', () => {
@@ -280,10 +314,10 @@ test('independent columns move up/down by elapsed time at different frame freque
   near(slowFrames.elapsedMs, 1000);
 });
 
-test('action and automatic resolution move the columns while pause freezes the game clock', () => {
+test('columns keep moving after a transfer chain and pause freezes the game clock', () => {
   const game = newGame([a, d, e, f, b], [
     tray('first', [[food('a-1', a), food('a-2', a), food('a-3', a)]]),
-    tray('stored', [[food('b-1', b), null, null]], 1),
+    tray('stored', [[food('b-1', b), food('b-2', b), null]], 1),
   ]);
   for (const id of ['b-1', 'a-1', 'a-2']) perform(game, id);
   const start = trayY(game, game.trays[0]);
@@ -298,15 +332,14 @@ test('action and automatic resolution move the columns while pause freezes the g
   advanceTime(game, 20_000);
   assert.deepEqual(game.columns.map(column => column.offset), pausedOffsets);
   assert.equal(game.elapsedMs, 100);
+  assert.equal(selectFood(game, 'b-2', true), null);
 
   setPaused(game, false);
-  assert.equal(game.status, 'resolving');
+  assert.equal(game.status, 'playing');
   advanceTime(game, 300);
   assert.equal(game.elapsedMs, 400);
   near(trayY(game, game.trays[0]), start - 6);
-  finishAction(game);
-  assert.equal(game.status, 'playing');
-  assertBalance(game);
+  perform(game, 'b-2');
 });
 
 test('one full column cycle preserves the tray, its opened layer and remaining food', () => {
@@ -486,7 +519,8 @@ test('level 3 can be finished with different strategies that pick only visible m
       const id = findVisibleOrderMatch(game, height, prioritize);
       assert.ok(id, `${name} stalled after ${game.completedOrders} completed orders`);
       followsWitness &&= id === level.witness[index];
-      perform(game, id, 280);
+      perform(game, id);
+      advanceTime(game, 280);
       assert.deepEqual(game.storage, []);
     }
     assert.equal(followsWitness, false, name);
@@ -501,6 +535,34 @@ const expectedLevels = [
   ...[[140, 18], [220, 24], [320, 30], [450, 35], [600, 35]]
     .map(([orders, foods]) => ({ trays: 24, foods, orders, minLayers: 2 })),
 ];
+
+function assertMediumLayout(level) {
+  const layers = level.trays.flatMap(tray => tray.layers.map(layer => layer.filter(Boolean)));
+  const pureTriples = layers.filter(layer => layer.length === 3 && layer.every(item => item.type === layer[0].type));
+  assert.ok(pureTriples.length < layers.length * 0.65, 'Too many layers fill a complete order on one tray');
+  assert.ok(layers.some(layer => new Set(layer.map(item => item.type)).size > 1), 'Expected mixed dishes within a layer');
+
+  const locations = new Map(level.trays.flatMap(tray =>
+    allFood([tray]).map(item => [item.id, { type: item.type, column: tray.columnIndex }])
+  ));
+  for (const [index, type] of level.orders.entries()) {
+    const ingredients = level.witness.slice(index * 3, index * 3 + 3).map(id => locations.get(id));
+    assert.deepEqual(ingredients.map(item => item.type), [type, type, type]);
+    assert.ok(new Set(ingredients.map(item => item.column)).size >= 2, `Order ${index + 1} stayed in one column`);
+  }
+
+  const height = 360;
+  const game = createGame(level);
+  setFieldHeight(game, height);
+  const startingSlots = projectTrays(game, height);
+  const visibleTrayFoods = new Map();
+  for (const slot of startingSlots) {
+    if (hitTest(startingSlots, visibleCenter(slot, height), height)?.item.id !== slot.item.id) continue;
+    if (!visibleTrayFoods.has(slot.trayId)) visibleTrayFoods.set(slot.trayId, new Set());
+    visibleTrayFoods.get(slot.trayId).add(slot.item.type);
+  }
+  assert.ok([...visibleTrayFoods.values()].some(types => types.size > 1), 'Expected mixed dishes on the first screen');
+}
 
 test('all seven levels are present in progression order', () => {
   assert.deepEqual(levels.map(level => level.id), [1, 2, 3, 4, 5, 6, 7]);
@@ -544,6 +606,7 @@ for (const [index, expected] of expectedLevels.entries()) {
     assert.equal(new Set(level.orders).size, expected.foods);
     assert.equal(level.witness.length, expectedItems);
     assert.equal(new Set(level.witness).size, expectedItems);
+    if (index >= 2) assertMediumLayout(level);
 
     const types = new Set([...items.map(item => item.type), ...level.orders]);
     for (const type of types) {

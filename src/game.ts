@@ -10,7 +10,6 @@ export const STORAGE_SLOTS = 5
 
 type ColumnIndex = 0 | 1 | 2 | 3
 type Outcome = 'playing' | 'won' | 'lost'
-type ActiveStatus = 'playing' | 'resolving'
 
 export type FoodItem = Readonly<{ id: string; type: FoodType }>
 export type Layer = [FoodItem | null, FoodItem | null, FoodItem | null]
@@ -61,9 +60,7 @@ export type Game = Presentation & {
   columns: MovingColumn[]
   nextOrderIndex: number
   elapsedMs: number
-  status: Outcome | 'resolving' | 'paused'
-  statusBeforePause: ActiveStatus
-  pendingOutcome: Outcome
+  status: Outcome | 'paused'
 }
 
 type StoragePosition = { kind: 'storage'; slot: number }
@@ -133,8 +130,6 @@ export function createGame(level: Level): Game {
     nextOrderIndex: 0,
     elapsedMs: 0,
     status: 'playing',
-    statusBeforePause: 'playing',
-    pendingOutcome: 'playing',
   }
   game.orders = Array.from({ length: ORDER_SLOTS }, () => nextOrder(game))
   setFieldHeight(game, LOGICAL_WIDTH)
@@ -157,7 +152,7 @@ export function trayY(game: Game, tray: Tray): number {
 }
 
 export function advanceTime(game: Game, elapsedMs: number): void {
-  if (game.status !== 'playing' && game.status !== 'resolving') return
+  if (game.status !== 'playing') return
 
   game.elapsedMs += elapsedMs
   for (const column of game.columns) {
@@ -166,11 +161,10 @@ export function advanceTime(game: Game, elapsedMs: number): void {
 }
 
 export function setPaused(game: Game, paused: boolean): void {
-  if (paused && (game.status === 'playing' || game.status === 'resolving')) {
-    game.statusBeforePause = game.status
+  if (paused && game.status === 'playing') {
     game.status = 'paused'
   } else if (!paused && game.status === 'paused') {
-    game.status = game.statusBeforePause
+    game.status = 'playing'
   }
 }
 
@@ -252,7 +246,6 @@ export function selectFood(game: Game, itemId: string, visible: boolean): Action
 
   const before = snapshot(game)
   const targetOrder = orderSlot(game, item)
-  game.status = 'resolving'
   layer[slot] = null
 
   const events: ActionEvent[] = []
@@ -261,15 +254,11 @@ export function selectFood(game: Game, itemId: string, visible: boolean): Action
     events.push({ kind: 'layer', trayId: tray.id, index: tray.activeLayerIndex })
   }
 
-  // Presentation starts with the selected item in flight, then reveals the layer.
+  // The scene can animate these snapshots independently of subsequent taps.
   events.unshift(receive(game, item, targetOrder, { kind: 'tray', trayId: tray.id, slot }))
   replaceCompletedOrder(game, targetOrder, events)
   drainStorage(game, events)
   const outcome = result(game)
-  game.pendingOutcome = outcome
+  game.status = outcome
   return { before, events, outcome }
-}
-
-export function finishAction(game: Game): void {
-  if (game.status === 'resolving') game.status = game.pendingOutcome
 }
